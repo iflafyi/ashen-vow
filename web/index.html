@@ -4,30 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Ashen Vow</title>
-<meta name="claude:search" content="Ashen Vow is an original 3D third-person action game in the soulslike genre with low-poly Blender models, written in Rust and compiled to WebAssembly for phones. Steer with a virtual stick, attack, roll and heal with flasks, rest at shrines and fight a boss; on death you drop your ash and can recover it.">
+<meta name="claude:search" content="Ashen Vow is an original 3D dark-fantasy action game in the soulslike genre, written in Rust and compiled to WebAssembly for phones, with low-poly characters and ruins modelled in Blender. Fight through three areas - Ashen Village, Sunken Abbey and Cinder Keep - with a virtual stick, light and heavy attacks, dodge rolls, healing flasks and lock-on. Rest at shrines to level up, recover your lost ash and defeat three bosses.">
+<meta name="theme-color" content="#140c0a">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background: #000;
-  }
-  #glcanvas {
-    display: block;
-    width: 100vw;
-    height: 100vh;
-    margin: 0;
-    padding: 0;
-    touch-action: none;
-    background: #000;
-  }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #140c0a; }
+  #glcanvas { display: block; width: 100vw; height: 100vh; margin: 0; padding: 0; touch-action: none; background: #140c0a; }
+  #load { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+          color: #f0b060; font: 600 22px/1.4 Georgia, serif; letter-spacing: 0.2em; pointer-events: none; transition: opacity .6s; }
+  #load small { color: #b9a88f; letter-spacing: 0.05em; font-size: 14px; margin-top: 8px; }
 </style>
 </head>
 <body>
-<canvas id="glcanvas" tabindex='1'></canvas>
+<canvas id="glcanvas" tabindex="1"></canvas>
+<div id="load">ASHEN VOW<small id="lp">kindling the flame…</small></div>
+<script>var register_plugin; /* the bundled quad_net plugin assigns this global */</script>
 <script src="mq_js_bundle.js"></script>
-<script>load("game.wasm");</script>
+<script src="sapp_jsutils.js"></script>
+<script src="quad-storage.js"></script>
+<script>
+  load("game.wasm");
+  // hide the loading veil once the game draws its first frames
+  (function () {
+    var t0 = Date.now();
+    var iv = setInterval(function () {
+      if (typeof wasm_exports !== "undefined" && wasm_exports && Date.now() - t0 > 600) {
+        var l = document.getElementById("load"); l.style.opacity = 0; setTimeout(function () { l.remove(); }, 700);
+        clearInterval(iv);
+      }
+    }, 200);
+  })();
+</script>
 </body>
 </html>
