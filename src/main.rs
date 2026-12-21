@@ -76,6 +76,100 @@ fn yaw_of(d: Vec2) -> f32 {
     (-d.x).atan2(-d.y)
 }
 
+const EYE: f32 = 50.; // first-person eye height (world units, 30 = 1 m)
+const VIEW_KEY: &str = "ashen_vow_view";
+
+fn load_fp_pref() -> bool {
+    quad_storage::STORAGE.lock().ok().and_then(|s| s.get(VIEW_KEY)).map_or(true, |v| v != "top")
+}
+fn store_fp_pref(fp: bool) {
+    if let Ok(mut s) = quad_storage::STORAGE.lock() {
+        s.set(VIEW_KEY, if fp { "fp" } else { "top" });
+    }
+}
+/// Forward direction (world xz) for a camera yaw; yaw 0 looks along -Z (north on the map).
+fn yaw_dir(yaw: f32) -> Vec2 {
+    vec2(yaw.sin(), -yaw.cos())
+}
+fn dir_yaw(d: Vec2) -> f32 {
+    d.x.atan2(-d.y)
+}
+fn wrap_angle(a: f32) -> f32 {
+    (a + PI).rem_euclid(TAU) - PI
+}
+/// Yaw that looks down the longest open line from `p` (used when the player (re)appears).
+fn open_yaw(lv: &level::Level, p: Vec2) -> f32 {
+    let mut best = (0f32, 0f32);
+    for k in 0..16 {
+        let a = k as f32 * TAU / 16.;
+        let d = yaw_dir(a);
+        let mut free = 0.;
+        while free < 640. && lv.at(p + d * (free + 20.)) != b'#' {
+            free += 20.;
+        }
+        if free > best.1 + 1. {
+            best = (a, free);
+        }
+    }
+    best.0
+}
+
+/// Arm pose for the first-person view model (knight's arms seen from the eyes).
+fn fp_pose(p: &Player, clock: f32) -> Pose {
+    let mut pose = Pose::default();
+    let sway = (p.walk).sin() * p.moving.min(1.);
+    let idle = (clock * 1.8).sin();
+    // guard: sword arm forward and raised, shield hand low and out of the way
+    pose.arm_r = rx(1.3 + 0.03 * idle + 0.06 * sway) * rz(0.1);
+    pose.arm_l = rx(0.35 - 0.05 * sway) * rz(-0.25);
+    let k = if p.dur > 0. { (p.t / p.dur).clamp(0., 1.) } else { 0. };
+    match p.act {
+        // slashes turn the shoulders (around the hips, i.e. under the eyes) so the arm keeps its size on screen
+        Act::Light(0) => {
+            let e = ease(k * 1.6);
+            pose.arm_r = rx(1.45) * ry(SLASH_ROLL);
+            pose.body = ry(lerp(-0.7, 0.9, e)) * rx(0.1);
+        }
+        Act::Light(1) => {
+            let e = ease(k * 1.6);
+            pose.arm_r = rx(1.35) * ry(-SLASH_ROLL);
+            pose.body = ry(lerp(0.9, -0.7, e)) * rx(0.1);
+        }
+        Act::Light(_) => {
+            let e = ease(k * 1.8);
+            pose.arm_r = rx(lerp(2.4, 1.0, e));
+            pose.body = rx(lerp(-0.1, 0.2, e));
+        }
+        Act::Heavy => {
+            if k < 0.52 {
+                let e = ease(k / 0.52);
+                pose.arm_r = rx(lerp(1.3, 2.7, e));
+            } else {
+                let e = ease((k - 0.52) / 0.2);
+                pose.arm_r = rx(lerp(2.7, 1.0, e));
+                pose.body = rx(0.2 * e);
+            }
+        }
+        Act::Roll => {
+            pose.arm_r = rx(0.5);
+            pose.arm_l = rx(0.4);
+        }
+        Act::Heal => {
+            let e = ease((k * 3.).min(1.)) - ease(((k - 0.75) * 4.).max(0.));
+            pose.arm_l = rx(lerp(0.35, 1.3, e)) * rz(lerp(-0.25, 0.1, e));
+            pose.arm_r = rx(0.6);
+        }
+        Act::Stagger => {
+            pose.arm_r = rx(0.4);
+            pose.arm_l = rx(0.1);
+        }
+        Act::None => {}
+    }
+    pose
+}
+
+const SLASH_ROLL: f32 = 1.2;
+
 fn walk_pose(pose: &mut Pose, phase: f32, amt: f32) {
     let s = phase.sin() * amt;
     pose.leg_l = rx(s * 0.65);
@@ -380,6 +474,15 @@ async fn main() {
     let mut dyn_v: Vec<Vertex> = Vec::with_capacity(60000);
     let mut fx_v: Vec<Vertex> = Vec::with_capacity(30000);
     let mut stat_sel: Option<u8> = None;
+    // first-person view state
+    let mut fp = load_fp_pref();
+    let mut yaw = 0f32;
+    let mut pitch = 0f32;
+    let mut look_touch: Option<(u64, Vec2)> = None;
+    let mut mouse_look: Option<Vec2> = None;
+    let mut prev_mode = g.mode;
+    let mut prev_pos = g.p.pos;
+    let mut vm_v: Vec<Vertex> = Vec::with_capacity(4000);
 
     loop {
         let (sw, sh) = (screen_width(), screen_height());
@@ -390,6 +493,7 @@ async fn main() {
         // ---------- input ----------
         let mut inp = Input::default();
         let mut taps: Vec<Vec2> = vec![];
+        let mut look_d = Vec2::ZERO; // look drag this frame, logical pixels
         if is_mouse_button_pressed(MouseButton::Left) {
             taps.push(mouse_position().into());
         }
@@ -427,6 +531,8 @@ async fn main() {
                         inp.act = true;
                     } else if p.x < sw * 0.5 && !ended {
                         touch.stick = Some((t.id, p, p));
+                    } else if fp && !ended {
+                        look_touch = Some((t.id, p));
                     }
                 }
             } else if ended {
@@ -434,6 +540,12 @@ async fn main() {
                 if touch.stick.map_or(false, |s| s.0 == t.id) {
                     touch.stick = None;
                 }
+                if look_touch.map_or(false, |l| l.0 == t.id) {
+                    look_touch = None;
+                }
+            } else if let Some(l) = look_touch.as_mut().filter(|l| l.0 == t.id) {
+                look_d += t.position - l.1;
+                l.1 = t.position;
             } else if let Some(s) = touch.stick.as_mut() {
                 if s.0 == t.id {
                     s.2 = t.position;
@@ -448,6 +560,7 @@ async fn main() {
         if ts.is_empty() {
             touch.seen.clear();
             touch.stick = None;
+            look_touch = None;
         }
         if let Some((_, o, c)) = touch.stick {
             let d = (c - o) / (b * 1.0);
@@ -456,17 +569,23 @@ async fn main() {
             }
         }
         let mut kb = Vec2::ZERO;
-        if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
+        let arrows = !fp;
+        if is_key_down(KeyCode::W) || arrows && is_key_down(KeyCode::Up) {
             kb.y -= 1.;
         }
-        if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
+        if is_key_down(KeyCode::S) || arrows && is_key_down(KeyCode::Down) {
             kb.y += 1.;
         }
-        if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
+        if is_key_down(KeyCode::A) || arrows && is_key_down(KeyCode::Left) {
             kb.x -= 1.;
         }
-        if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
+        if is_key_down(KeyCode::D) || arrows && is_key_down(KeyCode::Right) {
             kb.x += 1.;
+        }
+        let mut key_turn = Vec2::ZERO;
+        if fp {
+            key_turn.x = (is_key_down(KeyCode::Right) as i32 - is_key_down(KeyCode::Left) as i32) as f32;
+            key_turn.y = (is_key_down(KeyCode::Down) as i32 - is_key_down(KeyCode::Up) as i32) as f32;
         }
         if kb != Vec2::ZERO {
             inp.mv = kb.normalize();
@@ -500,7 +619,44 @@ async fn main() {
                 inp.heal |= hit(&lay.heal);
                 inp.lock |= hit(&lay.lock);
                 inp.act |= g.near_shrine().is_some() && hit(&lay.act);
+                let on_btn = [&lay.atk, &lay.roll, &lay.heavy, &lay.heal, &lay.lock, &lay.pause, &lay.act].iter().any(|bt| hit(bt));
+                if fp && !on_btn && p.x >= sw * 0.5 {
+                    mouse_look = Some(p);
+                }
             }
+            if fp && is_mouse_button_pressed(MouseButton::Right) {
+                mouse_look = Some(mouse_position().into());
+            }
+            if let Some(m) = mouse_look {
+                let p: Vec2 = mouse_position().into();
+                look_d += p - m;
+                mouse_look = Some(p);
+                if !is_mouse_button_down(MouseButton::Left) && !is_mouse_button_down(MouseButton::Right) {
+                    mouse_look = None;
+                }
+            }
+        } else {
+            mouse_look = None;
+        }
+        // ---------- first-person look ----------
+        if fp && g.mode == Mode::Play && !paused {
+            let sens = 3.4 / sw.max(sh);
+            yaw += look_d.x * sens + key_turn.x * 2.4 * dt;
+            pitch = (pitch - look_d.y * sens * 0.8 - key_turn.y * 1.4 * dt).clamp(-1.05, 0.9);
+            // lock-on steers the view toward the target
+            if let Some(f) = g.p.lock.and_then(|i| g.foes.get(i)) {
+                let d = f.pos - g.p.pos;
+                let want = dir_yaw(d);
+                yaw += wrap_angle(want - yaw) * (dt * 9.).min(1.);
+                let h = chars.of(f.kind).height * MS * 0.55;
+                let wp = ((h - EYE) / d.length().max(40.)).atan().clamp(-0.6, 0.5);
+                pitch += (wp - pitch) * (dt * 6.).min(1.);
+            }
+            yaw = wrap_angle(yaw);
+            let f2 = yaw_dir(yaw);
+            let r2 = vec2(-f2.y, f2.x);
+            inp.mv = r2 * inp.mv.x - f2 * inp.mv.y;
+            inp.aim = f2;
         }
         let pause_rect = Rect::new(lay.pause.pos.x - lay.pause.r * 1.3, lay.pause.pos.y - lay.pause.r * 1.3, lay.pause.r * 2.6, lay.pause.r * 2.6);
         if g.mode == Mode::Play && (tapped(&taps, pause_rect) || is_key_pressed(KeyCode::Escape)) && !paused {
@@ -512,6 +668,14 @@ async fn main() {
         if !paused {
             g.update(&inp, dt, &models);
         }
+        if g.mode == Mode::Play && (prev_mode != Mode::Play || g.p.pos.distance(prev_pos) > 120.) {
+            // fresh spawn, respawn or teleport: look down the most open path
+            yaw = open_yaw(&g.lv, g.p.pos);
+            pitch = -0.05;
+            cam_focus = g.p.pos;
+        }
+        prev_mode = g.mode;
+        prev_pos = g.p.pos;
         if let Some(a) = audio.as_mut() {
             for (s, v) in g.sfx.drain(..) {
                 a.play(s, v);
@@ -544,13 +708,65 @@ async fn main() {
             let s = g.shake * g.shake * 14.;
             shake = vec3(rand::gen_range(-s, s), rand::gen_range(-s, s), rand::gen_range(-s, s));
         }
-        let cam_pos = p3(cam_focus, 0.) + vec3(0., 330., 245.) * zoom + shake;
-        let cam_tgt = p3(cam_focus, 18.) + shake;
+        let first = fp && g.mode != Mode::Title && g.mode != Mode::Victory;
+        let (cam_pos, cam_tgt, cam_up, fovy, z_near, z_far);
+        if first {
+            cam_focus = g.p.pos;
+            let p = &g.p;
+            let k = if p.dur > 0. { (p.t / p.dur).clamp(0., 1.) } else { 0. };
+            let mv = p.moving.min(1.);
+            let mut eye = EYE - (p.walk * 2.).sin().abs() * 2.2 * mv;
+            let mut side = p.walk.sin() * 1.1 * mv;
+            let mut look_p = pitch;
+            let mut tilt = 0.;
+            match p.act {
+                Act::Roll => {
+                    let s = (k * PI).sin();
+                    eye -= s * 24.;
+                    look_p -= s * 0.35;
+                }
+                Act::Heavy => look_p -= if k > 0.5 { 0.12 * (1. - ((k - 0.5) * 3.).min(1.)) } else { -0.05 * k },
+                Act::Light(n) => {
+                    let s = (k * PI).sin();
+                    tilt = s * if n == 0 { 0.05 } else if n == 1 { -0.05 } else { 0. };
+                    look_p -= if n == 2 { s * 0.08 } else { 0. };
+                }
+                Act::Heal => eye -= 3.,
+                Act::Stagger => {
+                    look_p += (1. - k) * 0.15;
+                    tilt = (1. - k) * 0.08;
+                }
+                Act::None => {}
+            }
+            if g.mode == Mode::Dead {
+                let t = ease((g.mode_t * 1.4).min(1.));
+                eye = lerp(EYE, 9., t);
+                tilt = 1.25 * t;
+                look_p = lerp(pitch, 0.25, t);
+                side = 0.;
+            }
+            let dir = vec3(yaw.sin() * look_p.cos(), look_p.sin(), -yaw.cos() * look_p.cos());
+            let r = dir.cross(Vec3::Y).normalize();
+            cam_pos = p3(g.p.pos, eye) + r * side + shake * 0.35;
+            cam_tgt = cam_pos + dir * 100.;
+            cam_up = Quat::from_axis_angle(dir, -tilt) * Vec3::Y;
+            let aspect = sw / sh;
+            fovy = (2. * ((46f32).to_radians().tan() / aspect).atan()).clamp(52f32.to_radians(), 80f32.to_radians());
+            z_near = 3.;
+            z_far = 2000.;
+        } else {
+            cam_pos = p3(cam_focus, 0.) + vec3(0., 330., 245.) * zoom + shake;
+            cam_tgt = p3(cam_focus, 18.) + shake;
+            cam_up = Vec3::Y;
+            fovy = 42f32.to_radians();
+            z_near = 30.;
+            z_far = 2600.;
+        }
         let area = &AREAS[g.lv.idx];
         clear_background(area.clear);
-        set_camera(&Camera3D { position: cam_pos, target: cam_tgt, up: Vec3::Y, fovy: 42f32.to_radians(), z_near: 30., z_far: 2600., ..Default::default() });
+        set_camera(&Camera3D { position: cam_pos, target: cam_tgt, up: cam_up, fovy, z_near, z_far, ..Default::default() });
         let fwd = (cam_tgt - cam_pos).normalize();
-        let right = fwd.cross(Vec3::Y).normalize();
+        let right = fwd.cross(cam_up).normalize();
         let up = right.cross(fwd).normalize();
 
         // lights: nearest static ones + dynamic
@@ -576,9 +792,15 @@ async fn main() {
             lights.push(vec4(pr.pos.x, 30., pr.pos.y, 110.));
         }
         // a faint light that follows the player so they never stand in pitch black
-        lights.push(vec4(g.p.pos.x, 120., g.p.pos.y + 60., 210.));
+        if first {
+            lights.push(vec4(g.p.pos.x, 150., g.p.pos.y, 260.));
+        } else {
+            lights.push(vec4(g.p.pos.x, 120., g.p.pos.y + 60., 210.));
+        }
         gl_use_material(&mat);
-        set_frame_uniforms(&mat, &area.atmos, &lights, cam_pos, p3(g.p.pos, 0.), g.clock);
+        // the wall cut-away is only for the top-down camera: park its centre far away in first person
+        let cut = if first { vec3(1e6, 0., 1e6) } else { p3(g.p.pos, 0.) };
+        set_frame_uniforms(&mat, &area.atmos, &lights, cam_pos, cut, g.clock);
 
         g.lv.draw_static(cam_focus);
 
@@ -749,7 +971,7 @@ async fn main() {
             }
         }
         // player
-        let show_player = g.mode != Mode::Title;
+        let show_player = g.mode != Mode::Title && !first;
         if show_player {
             let dead_t = if g.mode == Mode::Dead { Some(g.mode_t) } else { None };
             let pose = player_pose(&g.p, clock, dead_t);
@@ -778,6 +1000,38 @@ async fn main() {
         }
         draw_tris(&dyn_v);
         draw_tris(&fx_v);
+        // first-person view model: the knight's own arms and sword, drawn over the world
+        if first && g.mode != Mode::Dead {
+            unsafe {
+                let mut gl = get_internal_gl();
+                gl.flush();
+                gl.quad_context.begin_default_pass(miniquad::PassAction::Clear { color: None, depth: Some(1.), stencil: None });
+                gl.quad_context.end_render_pass();
+            }
+            vm_v.clear();
+            let basis = Mat4::from_cols(right.extend(0.), up.extend(0.), (-fwd).extend(0.), cam_pos.extend(1.));
+            let pose = fp_pose(&g.p, clock);
+            // feet below the eyes, shoulders a little behind them
+            // narrow portrait screens: pull the sword arm toward the centre so it stays in view
+            let vm_x = 1. - 6. * (1. - sw / sh).clamp(0., 0.6);
+            let m = basis * Mat4::from_translation(vec3(vm_x, -EYE + 9., -2.)) * Mat4::from_scale(Vec3::splat(MS * 0.88));
+            chars.knight.emit_arms(&mut vm_v, m, &pose, LIT, 0.72);
+            let hand = chars.knight.hand(m, &pose, true);
+            let sm = hand * Mat4::from_quat(rx(-1.05));
+            chars.sword.emit(&mut vm_v, sm, None, None, LIT);
+            if g.save.weapon > 0 {
+                let tip = sm.transform_point3(vec3(0., 0., -1.1));
+                let a = if matches!(g.p.act, Act::Light(_) | Act::Heavy) { 0.75 } else { 0.25 + 0.1 * (clock * 5.).sin() };
+                billboard(&mut vm_v, tip, 2.5, right, up, Color::new(1., 0.5, 0.15, a));
+            }
+            if g.p.act == Act::Heal {
+                let hl = chars.knight.hand(m, &pose, false);
+                let at = hl.transform_point3(vec3(0., 0.05, -0.05));
+                billboard(&mut vm_v, at, 1.1, right, up, Color::new(1., 0.6, 0.2, 0.95));
+                billboard(&mut vm_v, at, 2.4, right, up, Color::new(1., 0.5, 0.1, 0.35));
+            }
+            draw_tris(&vm_v);
+        }
         gl_use_default_material();
         set_default_camera();
 
@@ -831,6 +1085,17 @@ async fn main() {
                 } else {
                     boss_ghost = 1.;
                 }
+                // first-person crosshair: a small ember dot, red when an enemy is within reach ahead
+                if first && g.mode == Mode::Play {
+                    let f2 = yaw_dir(yaw);
+                    let near = g.foes.iter().any(|f| {
+                        let d = f.pos - g.p.pos;
+                        !f.dead && d.length() < 70. + radius(f.kind) && d.normalize_or_zero().dot(f2) > 0.6
+                    });
+                    let c = if near { Color::new(1., 0.35, 0.2, 0.9) } else { Color::new(1., 0.9, 0.75, 0.55) };
+                    draw_circle(sw / 2., sh / 2., (b * 0.045).max(2.), c);
+                    draw_circle_lines(sw / 2., sh / 2., (b * 0.16).max(6.), 1.2, Color::new(c.r, c.g, c.b, c.a * 0.4));
+                }
                 // touch controls
                 if g.mode == Mode::Play {
                     let ghost = Color::new(0.05, 0.04, 0.04, 0.38);
@@ -872,6 +1137,9 @@ async fn main() {
                         draw_circle(k.x, k.y, b * 0.42, Color::new(1., 0.9, 0.8, 0.35));
                     } else if g.clock < 25. && touch.seen.is_empty() {
                         ui.centered("drag here to move", sw * 0.2, sh - b * 0.8, fs * 0.75, Color::new(1., 1., 1., 0.35));
+                        if fp {
+                            ui.centered("drag here to look", sw * 0.62, sh * 0.3, fs * 0.75, Color::new(1., 1., 1., 0.35));
+                        }
                     }
                 }
                 // messages
@@ -938,7 +1206,7 @@ async fn main() {
                 if stat_sel == Some(9) {
                     ui.centered("Tap New Game again to erase your journey", sw / 2., y + bh * 1.55, fs * 0.85, Color::new(1., 0.6, 0.5, 1.));
                 }
-                ui.centered("Left side: move  -  right side: attack, heavy, roll, flask, lock-on", sw / 2., sh - b * 0.9, fs * 0.72, Color::new(1., 1., 1., 0.7));
+                ui.centered("Left side: move  -  right side: look, attack, heavy, roll, flask, lock-on", sw / 2., sh - b * 0.9, fs * 0.72, Color::new(1., 1., 1., 0.7));
                 ui.centered("Rolling avoids all harm. Rest at shrines to grow stronger.", sw / 2., sh - b * 0.45, fs * 0.72, Color::new(1., 1., 1., 0.7));
             }
             Mode::Rest => {
@@ -1037,11 +1305,21 @@ async fn main() {
             let bh = b * 0.9;
             let r1 = Rect::new((sw - bw) / 2., sh * 0.4, bw, bh);
             let r2 = Rect::new((sw - bw) / 2., sh * 0.4 + bh * 1.25, bw, bh);
-            let r3 = Rect::new((sw - bw) / 2., sh * 0.4 + bh * 2.5, bw, bh);
+            let r3 = Rect::new((sw - bw) / 2., sh * 0.4 + bh * 3.75, bw, bh);
+            let r4 = Rect::new((sw - bw) / 2., sh * 0.4 + bh * 2.5, bw, bh);
             let snd_on = audio.as_ref().map_or(true, |a| a.enabled);
             ui.button(r1, "Resume", fs, true);
             ui.button(r2, if snd_on { "Sound: on" } else { "Sound: off" }, fs, false);
             ui.button(r3, "Quit to title", fs, false);
+            ui.button(r4, if fp { "View: first person" } else { "View: top-down" }, fs, false);
+            if tapped(&taps, r4) || is_key_pressed(KeyCode::V) {
+                fp = !fp;
+                store_fp_pref(fp);
+                if fp {
+                    yaw = dir_yaw(g.p.face);
+                    pitch = -0.05;
+                }
+            }
             if tapped(&taps, r1) || is_key_pressed(KeyCode::Escape) && get_time() > 0.5 {
                 paused = false;
             }
@@ -1056,7 +1334,7 @@ async fn main() {
                 g.has_save = true;
             }
         }
-        let _ = (PI, CELL);
+        let _ = (PI, CELL, FRAC_PI_2);
         next_frame().await
     }
 }

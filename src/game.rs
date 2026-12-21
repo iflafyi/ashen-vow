@@ -14,6 +14,8 @@ pub struct Input {
     pub heal: bool,
     pub lock: bool,
     pub act: bool,
+    /// First-person view: direction the camera looks (world xz). Zero = face the move direction.
+    pub aim: Vec2,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -530,7 +532,13 @@ impl Game {
 
         let free = matches!(p.act, Act::None);
         let mv = inp.mv;
-        if mv.length() > 0.1 && (free || p.act == Act::Heal) {
+        if inp.aim != Vec2::ZERO {
+            // first person: the body always faces where the camera looks (attacks commit early)
+            let early = matches!(p.act, Act::Light(_) | Act::Heavy) && p.t < 0.12;
+            if free || early || matches!(p.act, Act::Heal | Act::Stagger) {
+                p.face = inp.aim.normalize();
+            }
+        } else if mv.length() > 0.1 && (free || p.act == Act::Heal) {
             p.face = mv.normalize();
         }
         if let Some(d) = lock_dir {
@@ -553,7 +561,9 @@ impl Game {
                     p.regen = 0.6;
                     p.swing += 1;
                     p.hit_done = false;
-                    if mv.length() > 0.1 && lock_dir.is_none() {
+                    if inp.aim != Vec2::ZERO && lock_dir.is_none() {
+                        p.face = inp.aim.normalize();
+                    } else if mv.length() > 0.1 && lock_dir.is_none() {
                         p.face = mv.normalize();
                     }
                     events.push((Sfx::Swing, 0.6));
