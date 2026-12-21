@@ -212,6 +212,21 @@ impl Model {
         }
     }
 
+    /// Append only the arms (and the weapon slot): first-person view model.
+    pub fn emit_arms(&self, out: &mut Vec<Vertex>, m: Mat4, pose: &Pose, flag: f32, shade: f32) {
+        for part in self.parts.iter().filter(|p| matches!(p.slot, Slot::ArmL | Slot::ArmR | Slot::Weapon)) {
+            let pm = m * self.part_mat(part, pose);
+            for t in &part.tris {
+                let n = pm.transform_vector3(t.n).normalize_or_zero();
+                let f = if t.emis { EMIS } else { flag };
+                let c = if t.emis { t.col } else { Color::new(t.col.r * shade, t.col.g * shade, t.col.b * shade, t.col.a) };
+                for v in t.p {
+                    out.push(vtx(pm.transform_point3(v), c, n, f));
+                }
+            }
+        }
+    }
+
     /// World transform of the right (or left) hand: matrix you can attach an item to.
     pub fn hand(&self, m: Mat4, pose: &Pose, right: bool) -> Mat4 {
         let slot = if right { Slot::ArmR } else { Slot::ArmL };
